@@ -280,7 +280,8 @@ jobs:
 
       - name: Skip unsupported target
         if: ${{ !matrix.supported }}
-        run: echo "${{ matrix.label }} skipped: ${{ matrix.skip_reason }}"
+        run: |
+          echo "${{ matrix.label }} skipped: ${{ matrix.skip_reason }}"
 
   publish-github-release:
     name: Publish GitHub release notes
