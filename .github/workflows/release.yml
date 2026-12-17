@@ -1,0 +1,299 @@
+name: Publish release
+
+"on":
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, for example v1.0.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PROJECT_NAME: BiliRush
+  SOURCE_REPO: As2zk/BiliRush-close
+  PYTHON_VERSION: "3.12"
+  RELEASE_CATEGORY: BiliRush
+
+jobs:
+  build-seed:
+    name: Build and create release (Linux x64)
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.create_release.outputs.release_id }}
+      version: ${{ steps.release_version.outputs.version }}
+    steps:
+      - name: Resolve release version
+        id: release_version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version="$INPUT_VERSION"
+          if [ -z "$version" ]; then version="$REF_NAME"; fi
+          if [ -z "$version" ]; then
+            echo "Could not determine release version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: main
+          token: ${{ secrets.BILIRUSH_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install Linux build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf ccache
+
+      - name: Build Linux x64
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python build.py --install-deps --output-dir dist --asset-name BiliRush-linux-amd64
+
+      - name: Create distribution release
+        id: create_release
+        env:
+          RELEASE_URL: ${{ secrets.RELEASE_URL }}
+          RELEASE_API_KEY: ${{ secrets.RELEASE_API_KEY }}
+          RELEASE_VERSION: ${{ steps.release_version.outputs.version }}
+          RELEASE_CATEGORY: ${{ env.RELEASE_CATEGORY }}
+        shell: bash
+        run: |
+          if [ -z "$RELEASE_URL" ] || [ -z "$RELEASE_API_KEY" ]; then
+            echo "Missing RELEASE_URL or RELEASE_API_KEY secret" >&2
+            exit 1
+          fi
+
+          release_notes="Automated BiliRush release $RELEASE_VERSION. Download files from the distribution site.
+
+          下载地址：${RELEASE_URL%/}"
+
+          response_file="$RUNNER_TEMP/create-release-response.json"
+          if http_status=$(curl --silent --show-error \
+            --output "$response_file" \
+            --write-out '%{http_code}' \
+            -X POST "${RELEASE_URL%/}/api/ci/releases" \
+            -H "X-API-Key: $RELEASE_API_KEY" \
+            -F "version=$RELEASE_VERSION" \
+            -F "title=$RELEASE_VERSION" \
+            -F "category=$RELEASE_CATEGORY" \
+            -F "notes=$release_notes" \
+            -F "files=@dist/BiliRush-linux-amd64"); then
+            curl_status=0
+          else
+            curl_status=$?
+          fi
+
+          if [ "$curl_status" -ne 0 ]; then
+            echo "Could not reach release API (curl=$curl_status, HTTP=${http_status:-000})" >&2
+            exit "$curl_status"
+          fi
+
+          if [ "$http_status" = "201" ]; then
+            release_id=$(jq -er '.release.id' "$response_file")
+            echo "Created distribution release $release_id for $RELEASE_VERSION"
+          elif [ "$http_status" = "409" ]; then
+            echo "Release $RELEASE_VERSION already exists; reusing it"
+            releases_file="$RUNNER_TEMP/releases.json"
+            curl --fail-with-body --show-error --silent \
+              --retry 10 --retry-all-errors --retry-delay 5 \
+              "${RELEASE_URL%/}/api/releases" -o "$releases_file"
+            release_id=$(jq -r --arg version "$RELEASE_VERSION" --arg category "$RELEASE_CATEGORY" \
+              '.releases[] | select(.version == $version and .category == $category) | .id' "$releases_file" | head -n 1 || true)
+            if [ -z "$release_id" ]; then
+              echo "API returned 409 but the matching release was not found" >&2
+              exit 1
+            fi
+
+            if jq -e --arg id "$release_id" \
+              '.releases[] | select(.id == $id) | any(.artifacts[]?; .filename == "BiliRush-linux-amd64")' \
+              "$releases_file" >/dev/null; then
+              echo "Linux x64 executable is already attached; skipping duplicate upload"
+            else
+              curl --fail-with-body --show-error --silent \
+                --retry 10 --retry-all-errors --retry-delay 5 \
+                -X POST "${RELEASE_URL%/}/api/admin/releases/$release_id/artifacts" \
+                -H "X-API-Key: $RELEASE_API_KEY" \
+                -F "files=@dist/BiliRush-linux-amd64"
+            fi
+          else
+            echo "Release API returned HTTP $http_status" >&2
+            cat "$response_file" >&2 || true
+            exit 1
+          fi
+
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+
+  build-and-append:
+    name: Build and append ${{ matrix.label }}
+    needs: build-seed
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64
+            runner: windows-latest
+            artifact_name: BiliRush-windows-amd64.exe
+            output_name: BiliRush.exe
+            supported: true
+          - label: Windows ARM64
+            runner: windows-11-arm
+            artifact_name: BiliRush-windows-arm64.exe
+            output_name: BiliRush.exe
+            supported: false
+            skip_reason: "bili_ticket_gt_python 0.3.2 does not publish a win_arm64 wheel; source builds currently link the x64 ONNX Runtime library."
+          - label: Linux ARM64
+            runner: ubuntu-24.04-arm
+            artifact_name: BiliRush-linux-arm64
+            output_name: BiliRush
+            supported: true
+          - label: macOS Intel
+            runner: macos-15-intel
+            artifact_name: BiliRush-macos-amd64
+            output_name: BiliRush
+            supported: true
+          - label: macOS Apple Silicon
+            runner: macos-14
+            artifact_name: BiliRush-macos-arm64
+            output_name: BiliRush
+            supported: true
+
+    steps:
+      - name: Checkout private source
+        if: matrix.supported
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: main
+          token: ${{ secrets.BILIRUSH_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - name: Set up Python
+        if: matrix.supported
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install Linux build tools
+        if: matrix.supported && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf ccache
+
+      - name: Build executable
+        if: matrix.supported
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python build.py --install-deps --output-dir dist --asset-name "${{ matrix.output_name }}"
+
+      - name: Rename executable
+        if: matrix.supported
+        shell: bash
+        run: |
+          source_path="dist/${{ matrix.output_name }}"
+          target_path="dist/${{ matrix.artifact_name }}"
+          if [ ! -f "$source_path" ]; then
+            echo "Build output not found: $source_path" >&2
+            exit 1
+          fi
+          if [ "$source_path" != "$target_path" ]; then mv "$source_path" "$target_path"; fi
+          if [ "${{ runner.os }}" != "Windows" ]; then chmod +x "$target_path"; fi
+
+      - name: Append executable to distribution release
+        if: matrix.supported
+        env:
+          RELEASE_URL: ${{ secrets.RELEASE_URL }}
+          RELEASE_API_KEY: ${{ secrets.RELEASE_API_KEY }}
+          RELEASE_ID: ${{ needs.build-seed.outputs.release_id }}
+          ARTIFACT_NAME: ${{ matrix.artifact_name }}
+        shell: bash
+        run: |
+          if [ -z "$RELEASE_URL" ] || [ -z "$RELEASE_API_KEY" ] || [ -z "$RELEASE_ID" ]; then
+            echo "Missing RELEASE_URL, RELEASE_API_KEY, or RELEASE_ID" >&2
+            exit 1
+          fi
+
+          releases_file="$RUNNER_TEMP/releases.json"
+          curl --fail-with-body --show-error --silent \
+            --retry 10 --retry-all-errors --retry-delay 5 \
+            "${RELEASE_URL%/}/api/releases" -o "$releases_file"
+          if jq -e --arg id "$RELEASE_ID" --arg filename "$ARTIFACT_NAME" \
+            '.releases[] | select(.id == $id) | any(.artifacts[]?; .filename == $filename)' \
+            "$releases_file" >/dev/null; then
+            echo "$ARTIFACT_NAME is already attached; skipping duplicate upload"
+            exit 0
+          fi
+
+          response_file="$RUNNER_TEMP/release-upload-response.json"
+          attempt=0
+          delay=5
+          while true; do
+            attempt=$((attempt + 1))
+            echo "Uploading $ARTIFACT_NAME (attempt $attempt)"
+            if http_status=$(curl --silent --show-error \
+                --connect-timeout 20 --max-time 180 \
+                --output "$response_file" --write-out '%{http_code}' \
+                -X POST "${RELEASE_URL%/}/api/admin/releases/$RELEASE_ID/artifacts" \
+                -H "X-API-Key: $RELEASE_API_KEY" \
+                -F "files=@dist/$ARTIFACT_NAME"); then
+              curl_status=0
+            else
+              curl_status=$?
+            fi
+
+            if [ "$curl_status" -eq 0 ] && [[ "$http_status" =~ ^2[0-9][0-9]$ ]]; then
+              echo "Upload succeeded with HTTP $http_status"
+              cat "$response_file"
+              break
+            fi
+            if [ "$curl_status" -eq 0 ] && [[ "$http_status" =~ ^4[0-9][0-9]$ ]] \
+              && [ "$http_status" != "408" ] && [ "$http_status" != "429" ]; then
+              echo "Upload rejected with HTTP $http_status; will not retry" >&2
+              cat "$response_file" >&2 || true
+              exit 1
+            fi
+
+            echo "Upload failed (curl=$curl_status, HTTP=${http_status:-000}); retrying in ${delay}s" >&2
+            if [ -s "$response_file" ]; then cat "$response_file" >&2; fi
+            sleep "$delay"
+            if [ "$delay" -lt 60 ]; then
+              delay=$((delay * 2))
+              if [ "$delay" -gt 60 ]; then delay=60; fi
+            fi
+          done
+
+      - name: Skip unsupported target
+        if: ${{ !matrix.supported }}
+        run: echo "${{ matrix.label }} skipped: ${{ matrix.skip_reason }}"
+
+  summary:
+    name: Release summary
+    needs: [build-seed, build-and-append]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Write summary
+        shell: bash
+        run: |
+          echo "# BiliRush Release" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Release version: ${{ needs.build-seed.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Category: $RELEASE_CATEGORY" >> "$GITHUB_STEP_SUMMARY"
+          echo "Seed build and release result: ${{ needs.build-seed.result }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Other builds and uploads result: ${{ needs.build-and-append.result }}" >> "$GITHUB_STEP_SUMMARY"
