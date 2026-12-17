@@ -9,7 +9,7 @@ name: Publish release
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   PROJECT_NAME: BiliRush
@@ -282,9 +282,38 @@ jobs:
         if: ${{ !matrix.supported }}
         run: echo "${{ matrix.label }} skipped: ${{ matrix.skip_reason }}"
 
+  publish-github-release:
+    name: Publish GitHub release notes
+    needs: [build-seed, build-and-append]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create or update metadata-only GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_URL: ${{ secrets.RELEASE_URL }}
+        shell: bash
+        run: |
+          release_notes="Automated BiliRush release $RELEASE_VERSION. Download files from the distribution site.
+
+          下载地址：${RELEASE_URL%/}"
+
+          if gh release view "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_VERSION" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_VERSION" \
+              --notes "$release_notes"
+          else
+            gh release create "$RELEASE_VERSION" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_VERSION" \
+              --notes "$release_notes" \
+              --latest
+          fi
+
   summary:
     name: Release summary
-    needs: [build-seed, build-and-append]
+    needs: [build-seed, build-and-append, publish-github-release]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -297,3 +326,4 @@ jobs:
           echo "Category: $RELEASE_CATEGORY" >> "$GITHUB_STEP_SUMMARY"
           echo "Seed build and release result: ${{ needs.build-seed.result }}" >> "$GITHUB_STEP_SUMMARY"
           echo "Other builds and uploads result: ${{ needs.build-and-append.result }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "GitHub Release result: ${{ needs.publish-github-release.result }}" >> "$GITHUB_STEP_SUMMARY"
