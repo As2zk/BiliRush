@@ -168,7 +168,7 @@ jobs:
             output_name: BiliRush
             supported: true
           - label: macOS Apple Silicon
-            runner: macos-14
+            runner: macos-15
             artifact_name: BiliRush-macos-arm64
             output_name: BiliRush
             supported: true
